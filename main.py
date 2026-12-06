@@ -99,46 +99,75 @@ def num(s):
 
 
 # ---------------- Be Forward ----------------
-BF_URL = "https://www.beforward.jp/stocklist/sortkey=n/view_cnt=100/page={page}"
+# Server-side filters (all confirmed in Be Forward's own links): Japan stock,
+# manufacture year from, right-hand drive, engine size, body type, newest first.
+BF_URL = ("https://www.beforward.jp/stocklist/stock_country=47/mfg_year_from={yf}"
+          "/steering=Right/cc_from=1500/cc_to=2500/veh_type={vt}"
+          "/sortkey=n/view_cnt=100/page={page}")
+BF_BODY_TYPES = {"sedan": 4, "hatchback": 3, "suv": 6, "wagon": 5,
+                 "coupe": 1, "convertible": 2, "mini van": 15}
+MAX_PAGES_BF = 2
+
+
+def parse_bf_page(soup):
+    cars = {}
+    for node in soup.find_all(string=re.compile(r"Ref No\.")):
+        box = node.parent
+        while box and not (re.search(r"Mileage", box.get_text(" "))
+                           and box.get_text(" ").count("Ref No.") == 1):
+            box = box.parent
+            if box is None or box.name in ("body", "html"):
+                box = None
+                break
+        if not box:
+            continue
+        t = box.get_text(" ", strip=True)
+        if re.search(r"\bSOLD\b", t):
+            continue
+        m = re.search(r"Ref No\.?\s*([A-Z]{1,3}\d+)", t)
+        if not m:
+            continue
+        g = lambda rx: (re.search(rx, t, re.I) or [None, None])[1]
+        ym = re.search(r"Year\s*(\d{4})(?:\s*/\s*(\d{1,2}))?", t)
+        links = box.find_all("a", href=re.compile(r"/id/\d+"))
+        title = next((a.get_text(" ", strip=True) for a in links
+                      if re.match(r"^\d{4}\s+\S", a.get_text(" ", strip=True))), m.group(1))
+        c = Car(
+            site="beforward", ref=m.group(1), title=title,
+            url=urljoin("https://www.beforward.jp", links[0]["href"]) if links
+                else "https://www.beforward.jp/",
+            year=int(ym.group(1)) if ym else None,
+            month=int(ym.group(2)) if ym and ym.group(2) else None,
+            km=num(g(r"Mileage\s*([\d,]+)\s*km")),
+            cc=num(g(r"Engine\s*([\d,]+)\s*cc")),
+            trans=g(r"Trans\.?\s*(AT|MT|CVT|DCT)"),
+            steering=g(r"Steering\s*(Right|Left)"),
+            price=g(r"Price\s*\$\s*([\d,]+)"),
+        )
+        old = cars.get(c.ref)
+        if old is None or (c.steering and not old.steering):
+            cars[c.ref] = c
+    return cars
 
 
 def scrape_beforward(checked):
-    cars = {}
-    for p in range(1, MAX_PAGES + 1):
-        soup = BeautifulSoup(get(BF_URL.format(page=p)), "html.parser")
-        for node in soup.find_all(string=re.compile(r"Ref No\.")):
-            box = node.parent
-            while box and not (re.search(r"Mileage", box.get_text(" "))
-                               and box.get_text(" ").count("Ref No.") == 1):
-                box = box.parent
-                if box is None or box.name in ("body", "html"):
-                    box = None
+    yf = cutoff()[0]
+    found, errors = {}, 0
+    for name, vt in BF_BODY_TYPES.items():
+        try:
+            for p in range(1, MAX_PAGES_BF + 1):
+                soup = BeautifulSoup(get(BF_URL.format(yf=yf, vt=vt, page=p)), "html.parser")
+                page = parse_bf_page(soup)
+                time.sleep(1.5)
+                new = {k: v for k, v in page.items() if k not in found}
+                found.update(new)
+                if not new:
                     break
-            if not box:
-                continue
-            t = box.get_text(" ", strip=True)
-            m = re.search(r"Ref No\.?\s*([A-Z]{1,3}\d+)", t)
-            if not m or m.group(1) in cars:
-                continue
-            g = lambda rx: (re.search(rx, t, re.I) or [None, None])[1]
-            ym = re.search(r"Year\s*(\d{4})(?:\s*/\s*(\d{1,2}))?", t)
-            a = box.find("a", href=re.compile(r"/id/\d+")) or box.find("a", href=True)
-            head = box.find(["h2", "h3", "h4"])
-            c = Car(
-                site="beforward", ref=m.group(1),
-                title=(head.get_text(" ", strip=True) if head else m.group(1)),
-                url=urljoin("https://www.beforward.jp", a["href"]) if a else "https://www.beforward.jp/",
-                year=int(ym.group(1)) if ym else None,
-                month=int(ym.group(2)) if ym and ym.group(2) else None,
-                km=num(g(r"Mileage\s*([\d,]+)\s*km")),
-                cc=num(g(r"Engine\s*([\d,]+)\s*cc")),
-                trans=g(r"Trans\.?\s*(AT|MT|CVT)"),
-                steering=g(r"Steering\s*(Right|Left)"),
-                price=g(r"Price\s*\$\s*([\d,]+)"),
-            )
-            cars[c.ref] = c
-        time.sleep(1.5)
-    return list(cars.values())
+        except RuntimeError:
+            errors += 1
+    if errors == len(BF_BODY_TYPES):
+        raise RuntimeError("beforward unreachable")
+    return list(found.values())
 
 
 # ---------------- Papera ----------------
@@ -292,13 +321,18 @@ def main():
         if not bad and failing.get(name):
             tg(f"✅ Car bot: {name} scraper is working again.")
         failing[name] = bad
+        reasons, n_new = {}, 0
         for c in cars:
             if c.key in checked:
                 continue
-            ok, _ = passes(c)
+            n_new += 1
+            ok, why = passes(c)
             checked[c.key] = "yes" if ok else "no"
             if ok:
                 matches.append(c)
+            else:
+                reasons[why] = reasons.get(why, 0) + 1
+        print(f"{name}: parsed {len(cars)}, new {n_new}, rejected {reasons}")
 
     if first_run:
         tg(f"✅ Car bot is live. {len(matches)} cars match right now. "
