@@ -18,6 +18,14 @@ REQUIRE_RHD = True         # right-hand drive only
 
 MAX_PAGES = 3              # result pages scanned per site per run
 MAX_DETAIL_FETCHES = 40    # Papera detail pages fetched per run
+# Papera body types to search (trucks, pickups, vans, buses, ambulances are left out).
+PAPERA_BODY_TYPES = ["SEDAN", "SUV", "HATCHBACK", "COUPE", "CONVERTIBLE",
+                     "STATION WAGON", "MINI VAN"]
+MAX_PAGES_PAPERA = 2       # result pages per body type
+# Second safety net for both sites: skip any title containing these words.
+EXCLUDE_TITLE = re.compile(
+    r"\b(truck|pick ?up|hi-?lux|hiace|van|bus|ambulance|dump|crane|minicab|"
+    r"hijet|town ?ace|lite ?ace|caravan|elf|canter|dyna|toyoace)\b", re.I)
 STATE_FILE = Path("seen.json")
 MAX_STATE = 20_000
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -37,6 +45,7 @@ class Car:
     cc: int | None = None
     trans: str | None = None
     steering: str | None = None   # "Right" / "Left" / None (unknown)
+    manu_year: int | None = None
     price: str | None = None
 
     @property
@@ -52,8 +61,12 @@ def cutoff():
 def passes(c: Car):
     """Return (ok, reason). Unknown mileage/cc/year => reject (can't verify)."""
     cy, cm = cutoff()
+    if EXCLUDE_TITLE.search(c.title or ""):
+        return False, "body type"
     if c.year is None:
         return False, "no year"
+    if c.manu_year is not None and c.manu_year <= cy:
+        return False, "too old (manufacture year)"
     if c.month:
         if (c.year, c.month) < (cy, cm):
             return False, "too old"
@@ -136,18 +149,20 @@ PA_DETAIL = "https://www.papera.com/detail.php?ref={ref}"
 def parse_papera_detail(text, c: Car):
     g = lambda rx: (re.search(rx, text, re.I) or [None, None])[1]
     c.km = num(g(r"Mileage[^\d]{0,25}([\d,]+)\s*km"))
-    c.cc = num(g(r"(?:Displacement|Engine\s*size|Engine|CC)[^\d]{0,25}([\d,]{3,6})\s*cc"))
-    c.steering = g(r"Steering[^A-Za-z]{0,12}(Right|Left)")
-    c.trans = g(r"Transmission[^A-Za-z]{0,12}(A/?T|M/?T|CVT|Automatic|Manual)")
+    c.cc = num(g(r"\bCC\b[^\d]{0,25}([\d,]{3,6})\s*cc"))
+    my = g(r"Manu\.?\s*Year[^\d]{0,10}(\d{4})")
+    c.manu_year = int(my) if my else None
+    t = re.search(r"Transmission\s*([A-Z0-9 ]{0,4}?(?:A/?T|M/?T|CVT))", text, re.I)
+    c.trans = t.group(1).strip() if t else None
     return c
 
 
-def scrape_papera(checked):
+def papera_search(extra, pages):
     cy, _ = cutoff()
     found = {}
-    for p in range(1, MAX_PAGES + 1):
+    for p in range(1, pages + 1):
         params = {"yf": cy, "cc_a": MIN_CC, "cc_b": 2500, "mile": MAX_KM,
-                  "find": "Search"}
+                  "find": "Search", **extra}
         if p > 1:
             params["page"] = p
         soup = BeautifulSoup(get(PA_LIST, params), "html.parser")
@@ -178,17 +193,42 @@ def scrape_papera(checked):
         time.sleep(1.5)
         if len(found) == before:
             break   # page param ignored or no more results
+    return found
+
+
+def scrape_papera(checked):
+    found, errors = {}, 0
+    for ct in PAPERA_BODY_TYPES:
+        try:
+            for ref, c in papera_search({"ct": ct}, MAX_PAGES_PAPERA).items():
+                found.setdefault(ref, c)
+        except RuntimeError:
+            errors += 1
+    if errors == len(PAPERA_BODY_TYPES):
+        raise RuntimeError("papera unreachable")
+
+    # Papera detail pages have no steering field; left-hand-drive stock is listed
+    # separately, so collect those refs and exclude them.
+    lhd, lhd_ok = set(), True
+    try:
+        lhd = set(papera_search({"left_hand": "YES"}, MAX_PAGES_PAPERA))
+    except RuntimeError:
+        lhd_ok = False
 
     out, fetched = [], 0
     for ref, c in found.items():
         if c.key in checked:
             continue
-        if fetched >= MAX_DETAIL_FETCHES:
-            break
-        ok, why = passes(Car(**{**c.__dict__, "km": 0, "cc": MIN_CC}))  # year pre-check
-        if not ok and why.startswith("too old"):
+        if ref in lhd or re.search(r"\bLHD\b", c.title, re.I):
             checked[c.key] = "no"
             continue
+        c.steering = "Right" if lhd_ok else None
+        ok, why = passes(Car(**{**c.__dict__, "km": 0, "cc": MIN_CC}))  # cheap pre-check
+        if not ok and (why.startswith("too old") or why == "body type"):
+            checked[c.key] = "no"
+            continue
+        if fetched >= MAX_DETAIL_FETCHES:
+            break
         try:
             text = BeautifulSoup(get(PA_DETAIL.format(ref=ref)), "html.parser").get_text(" ", strip=True)
         except RuntimeError:
@@ -207,7 +247,8 @@ def tg(text):
     r = requests.post(
         f"https://api.telegram.org/bot{os.environ['TELEGRAM_TOKEN']}/sendMessage",
         json={"chat_id": os.environ["TELEGRAM_CHAT_ID"], "text": text,
-              "parse_mode": "HTML"}, timeout=30)
+              "parse_mode": "HTML",
+              "link_preview_options": {"is_disabled": True}}, timeout=30)
     r.raise_for_status()
 
 
