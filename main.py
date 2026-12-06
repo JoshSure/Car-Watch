@@ -14,6 +14,8 @@ MAX_AGE_YEARS = 6          # from manufacture date
 MAX_KM = 50_000
 MIN_CC, MAX_CC = 1500, 2400
 REQUIRE_RHD = True         # right-hand drive only
+MAX_PRICE_USD = 20_000     # FOB price in USD; nothing above this is shown
+ALLOW_UNKNOWN_PRICE = False  # True = also alert on 'ASK' (price on request) cars
 # transmission: any (A/T or M/T)
 
 MAX_PAGES = 3              # result pages scanned per site per run
@@ -53,6 +55,14 @@ class Car:
         return f"{self.site}:{self.ref}"
 
 
+def price_value(price):
+    """'22,310' -> 22310; 'ASK' / None -> None."""
+    if not price:
+        return None
+    m = re.search(r"\d[\d,]*", price)
+    return int(m.group(0).replace(",", "")) if m else None
+
+
 def cutoff():
     t = date.today()
     return t.year - MAX_AGE_YEARS, t.month
@@ -63,6 +73,12 @@ def passes(c: Car):
     cy, cm = cutoff()
     if EXCLUDE_TITLE.search(c.title or ""):
         return False, "body type"
+    pv = price_value(c.price)
+    if pv is None:
+        if not ALLOW_UNKNOWN_PRICE:
+            return False, "price"
+    elif pv > MAX_PRICE_USD:
+        return False, "price"
     if c.year is None:
         return False, "no year"
     if c.manu_year is not None and c.manu_year <= cy:
@@ -102,7 +118,7 @@ def num(s):
 # Server-side filters (all confirmed in Be Forward's own links): Japan stock,
 # manufacture year from, right-hand drive, engine size, body type, newest first.
 BF_URL = ("https://www.beforward.jp/stocklist/stock_country=47/mfg_year_from={yf}"
-          "/steering=Right/cc_from=1500/cc_to=2500/veh_type={vt}"
+          "/steering=Right/cc_from=1500/cc_to=2500/fob_price_to={pt}/veh_type={vt}"
           "/sortkey=n/view_cnt=100/page={page}")
 BF_BODY_TYPES = {"sedan": 4, "hatchback": 3, "suv": 6, "wagon": 5,
                  "coupe": 1, "convertible": 2, "mini van": 15}
@@ -156,7 +172,7 @@ def scrape_beforward(checked):
     for name, vt in BF_BODY_TYPES.items():
         try:
             for p in range(1, MAX_PAGES_BF + 1):
-                soup = BeautifulSoup(get(BF_URL.format(yf=yf, vt=vt, page=p)), "html.parser")
+                soup = BeautifulSoup(get(BF_URL.format(yf=yf, pt=MAX_PRICE_USD, vt=vt, page=p)), "html.parser")
                 page = parse_bf_page(soup)
                 time.sleep(1.5)
                 new = {k: v for k, v in page.items() if k not in found}
@@ -191,7 +207,7 @@ def papera_search(extra, pages):
     found = {}
     for p in range(1, pages + 1):
         params = {"yf": cy, "cc_a": MIN_CC, "cc_b": 2500, "mile": MAX_KM,
-                  "find": "Search", **extra}
+                  "pt": MAX_PRICE_USD, "find": "Search", **extra}
         if p > 1:
             params["page"] = p
         soup = BeautifulSoup(get(PA_LIST, params), "html.parser")
@@ -253,6 +269,8 @@ def scrape_papera(checked):
             continue
         c.steering = "Right" if lhd_ok else None
         ok, why = passes(Car(**{**c.__dict__, "km": 0, "cc": MIN_CC}))  # cheap pre-check
+        if why == "price":
+            continue    # not cached: the price may drop later
         if not ok and (why.startswith("too old") or why == "body type"):
             checked[c.key] = "no"
             continue
@@ -327,7 +345,8 @@ def main():
                 continue
             n_new += 1
             ok, why = passes(c)
-            checked[c.key] = "yes" if ok else "no"
+            if ok or why != "price":     # price rejections are re-checked next run
+                checked[c.key] = "yes" if ok else "no"
             if ok:
                 matches.append(c)
             else:
