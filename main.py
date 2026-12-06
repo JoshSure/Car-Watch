@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Japanese used-car watcher: Papera + Be Forward -> Telegram."""
+import html, json, os, re, sys, time
+from dataclasses import dataclass
+from datetime import date
+from pathlib import Path
+from urllib.parse import urljoin
+
+import requests
+from bs4 import BeautifulSoup
+
+# ---------------- YOUR FILTERS ----------------
+MAX_AGE_YEARS = 6          # from manufacture date
+MAX_KM = 50_000
+MIN_CC, MAX_CC = 1500, 2400
+REQUIRE_RHD = True         # right-hand drive only
+# transmission: any (A/T or M/T)
+
+MAX_PAGES = 3              # result pages scanned per site per run
+MAX_DETAIL_FETCHES = 40    # Papera detail pages fetched per run
+STATE_FILE = Path("seen.json")
+MAX_STATE = 20_000
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+# ----------------------------------------------
+
+
+@dataclass
+class Car:
+    site: str
+    ref: str
+    title: str = ""
+    url: str = ""
+    year: int | None = None
+    month: int | None = None
+    km: int | None = None
+    cc: int | None = None
+    trans: str | None = None
+    steering: str | None = None   # "Right" / "Left" / None (unknown)
+    price: str | None = None
+
+    @property
+    def key(self):
+        return f"{self.site}:{self.ref}"
+
+
+def cutoff():
+    t = date.today()
+    return t.year - MAX_AGE_YEARS, t.month
+
+
+def passes(c: Car):
+    """Return (ok, reason). Unknown mileage/cc/year => reject (can't verify)."""
+    cy, cm = cutoff()
+    if c.year is None:
+        return False, "no year"
+    if c.month:
+        if (c.year, c.month) < (cy, cm):
+            return False, "too old"
+    elif c.year <= cy:   # year only: 2020 could be before cutoff month, so skip
+        return False, "too old (year only)"
+    if c.km is None or c.km > MAX_KM:
+        return False, "mileage"
+    if c.cc is None or not (MIN_CC <= c.cc <= MAX_CC):
+        return False, "engine"
+    if REQUIRE_RHD and c.steering and c.steering.lower() != "right":
+        return False, "steering"
+    return True, ""
+
+
+def get(url, params=None, tries=3):
+    for i in range(tries):
+        try:
+            r = requests.get(url, params=params, timeout=30,
+                             headers={"User-Agent": UA, "Accept-Language": "en"})
+            r.raise_for_status()
+            return r.text
+        except requests.RequestException as e:
+            print(f"  GET failed ({e}), try {i+1}", file=sys.stderr)
+            time.sleep(2 * (i + 1))
+    raise RuntimeError(f"could not fetch {url}")
+
+
+def num(s):
+    return int(s.replace(",", "")) if s else None
+
+
+# ---------------- Be Forward ----------------
+BF_URL = "https://www.beforward.jp/stocklist/sortkey=n/view_cnt=100/page={page}"
+
+
+def scrape_beforward(checked):
+    cars = {}
+    for p in range(1, MAX_PAGES + 1):
+        soup = BeautifulSoup(get(BF_URL.format(page=p)), "html.parser")
+        for node in soup.find_all(string=re.compile(r"Ref No\.")):
+            box = node.parent
+            while box and not (re.search(r"Mileage", box.get_text(" "))
+                               and box.get_text(" ").count("Ref No.") == 1):
+                box = box.parent
+                if box is None or box.name in ("body", "html"):
+                    box = None
+                    break
+            if not box:
+                continue
+            t = box.get_text(" ", strip=True)
+            m = re.search(r"Ref No\.?\s*([A-Z]{1,3}\d+)", t)
+            if not m or m.group(1) in cars:
+                continue
+            g = lambda rx: (re.search(rx, t, re.I) or [None, None])[1]
+            ym = re.search(r"Year\s*(\d{4})(?:\s*/\s*(\d{1,2}))?", t)
+            a = box.find("a", href=re.compile(r"/id/\d+")) or box.find("a", href=True)
+            head = box.find(["h2", "h3", "h4"])
+            c = Car(
+                site="beforward", ref=m.group(1),
+                title=(head.get_text(" ", strip=True) if head else m.group(1)),
+                url=urljoin("https://www.beforward.jp", a["href"]) if a else "https://www.beforward.jp/",
+                year=int(ym.group(1)) if ym else None,
+                month=int(ym.group(2)) if ym and ym.group(2) else None,
+                km=num(g(r"Mileage\s*([\d,]+)\s*km")),
+                cc=num(g(r"Engine\s*([\d,]+)\s*cc")),
+                trans=g(r"Trans\.?\s*(AT|MT|CVT)"),
+                steering=g(r"Steering\s*(Right|Left)"),
+                price=g(r"Price\s*\$\s*([\d,]+)"),
+            )
+            cars[c.ref] = c
+        time.sleep(1.5)
+    return list(cars.values())
+
+
+# ---------------- Papera ----------------
+PA_LIST = "https://www.papera.com/list.php"
+PA_DETAIL = "https://www.papera.com/detail.php?ref={ref}"
+
+
+def parse_papera_detail(text, c: Car):
+    g = lambda rx: (re.search(rx, text, re.I) or [None, None])[1]
+    c.km = num(g(r"Mileage[^\d]{0,25}([\d,]+)\s*km"))
+    c.cc = num(g(r"(?:Displacement|Engine\s*size|Engine|CC)[^\d]{0,25}([\d,]{3,6})\s*cc"))
+    c.steering = g(r"Steering[^A-Za-z]{0,12}(Right|Left)")
+    c.trans = g(r"Transmission[^A-Za-z]{0,12}(A/?T|M/?T|CVT|Automatic|Manual)")
+    return c
+
+
+def scrape_papera(checked):
+    cy, _ = cutoff()
+    found = {}
+    for p in range(1, MAX_PAGES + 1):
+        params = {"yf": cy, "cc_a": MIN_CC, "cc_b": 2500, "mile": MAX_KM,
+                  "find": "Search"}
+        if p > 1:
+            params["page"] = p
+        soup = BeautifulSoup(get(PA_LIST, params), "html.parser")
+        before = len(found)
+        for a in soup.find_all("a", href=re.compile(r"detail\.php\?ref=(\d+)")):
+            ref = re.search(r"ref=(\d+)", a["href"]).group(1)
+            if ref in found:
+                continue
+            box = a
+            for _ in range(5):   # climb to the list item
+                if box.parent and box.parent.name not in ("body", "html", "ul", "ol"):
+                    box = box.parent
+                else:
+                    break
+            t = box.get_text(" ", strip=True)
+            if "SOLD OUT" in t.upper():
+                continue
+            ym = re.search(r"\b(20\d{2})(?:\.(\d{2}))?\b", t)
+            h = box.find(["h3", "h2"])
+            found[ref] = Car(
+                site="papera", ref=ref,
+                title=(h.get_text(" ", strip=True) if h else a.get_text(" ", strip=True)),
+                url=PA_DETAIL.format(ref=ref),
+                year=int(ym.group(1)) if ym else None,
+                month=int(ym.group(2)) if ym and ym.group(2) else None,
+                price=(re.search(r"FOB\s*(?:USD\s*)?([\d,]+|ASK)", t) or [None, None])[1],
+            )
+        time.sleep(1.5)
+        if len(found) == before:
+            break   # page param ignored or no more results
+
+    out, fetched = [], 0
+    for ref, c in found.items():
+        if c.key in checked:
+            continue
+        if fetched >= MAX_DETAIL_FETCHES:
+            break
+        ok, why = passes(Car(**{**c.__dict__, "km": 0, "cc": MIN_CC}))  # year pre-check
+        if not ok and why.startswith("too old"):
+            checked[c.key] = "no"
+            continue
+        try:
+            text = BeautifulSoup(get(PA_DETAIL.format(ref=ref)), "html.parser").get_text(" ", strip=True)
+        except RuntimeError:
+            continue
+        fetched += 1
+        out.append(parse_papera_detail(text, c))
+        time.sleep(1.5)
+    return out
+
+
+# ---------------- Telegram + state ----------------
+def tg(text):
+    if os.environ.get("DRY_RUN"):
+        print("[DRY RUN]", text, "\n")
+        return
+    r = requests.post(
+        f"https://api.telegram.org/bot{os.environ['TELEGRAM_TOKEN']}/sendMessage",
+        json={"chat_id": os.environ["TELEGRAM_CHAT_ID"], "text": text,
+              "parse_mode": "HTML"}, timeout=30)
+    r.raise_for_status()
+
+
+def fmt(c: Car):
+    e = html.escape
+    when = f"{c.year}/{c.month:02d}" if c.month else str(c.year)
+    warn = "" if c.steering else "\n⚠️ Steering not confirmed, check the listing"
+    return (f"🚗 <b>{e(c.title)}</b> ({c.site})\n"
+            f"Year {when} · {c.km:,} km · {c.cc:,} cc · {e(c.trans or '?')}\n"
+            f"Price: {e(('$' + c.price) if c.price and c.price != 'ASK' else (c.price or '?'))}"
+            f"{warn}\n{c.url}")
+
+
+def load_state():
+    if STATE_FILE.exists():
+        return json.loads(STATE_FILE.read_text()), False
+    return {"checked": {}, "failing": {}}, True
+
+
+def save_state(st):
+    items = list(st["checked"].items())[-MAX_STATE:]
+    st["checked"] = dict(items)
+    STATE_FILE.write_text(json.dumps(st, indent=0))
+
+
+def main():
+    st, first_run = load_state()
+    checked, failing = st["checked"], st["failing"]
+    matches = []
+    for name, fn in (("papera", scrape_papera), ("beforward", scrape_beforward)):
+        try:
+            cars = fn(checked)
+            bad = False
+            if name == "beforward" and not cars:
+                bad = True   # parsed nothing: layout probably changed
+        except Exception as e:
+            print(f"{name} failed: {e}", file=sys.stderr)
+            cars, bad = [], True
+        if bad and not failing.get(name):
+            tg(f"⚠️ Car bot: the {name} scraper returned nothing/failed. The site may have changed.")
+        if not bad and failing.get(name):
+            tg(f"✅ Car bot: {name} scraper is working again.")
+        failing[name] = bad
+        for c in cars:
+            if c.key in checked:
+                continue
+            ok, _ = passes(c)
+            checked[c.key] = "yes" if ok else "no"
+            if ok:
+                matches.append(c)
+
+    if first_run:
+        tg(f"✅ Car bot is live. {len(matches)} cars match right now. "
+           f"Showing up to 5, then you'll only get new ones.")
+        matches = matches[:5]
+    for c in matches:
+        tg(fmt(c))
+        time.sleep(0.5)
+    print(f"done: {len(matches)} alerts")
+    save_state(st)
+
+
+if __name__ == "__main__":
+    main()
