@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Japanese used-car watcher: Papera + Be Forward -> Telegram."""
 import html, json, os, re, sys, time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from urllib.parse import urljoin
@@ -18,6 +18,44 @@ REQUIRE_RHD = True         # right-hand drive only
 MAX_PRICE_USD = 20_000     # FOB price in USD; nothing above this is shown
 ALLOW_UNKNOWN_PRICE = False  # True = also alert on 'ASK' (price on request) cars
 # transmission: any (A/T or M/T)
+
+# ---------------- HILLS / ECONOMY / VALUE (Kenya) ----------------
+# Every car that passes the hard filters gets a score; only cars at or above
+# MIN_SCORE are alerted, and the best ones are sent first.
+MIN_SCORE = 4.0
+REQUIRE_AWD = False        # True = 4WD/AWD only (unknown drive is then rejected)
+# Non-Japanese makes: parts and mechanics are scarce and dear outside Nairobi.
+EXCLUDE_MAKES = re.compile(
+    r"\b(bmw|mercedes|benz|audi|volkswagen|vw|volvo|mini|land ?rover|range ?rover|"
+    r"jaguar|porsche|peugeot|citroen|renault|fiat|alfa|jeep|chevrolet|ford|tesla)\b", re.I)
+# Damage / condition words in the title.
+EXCLUDE_CONDITION = re.compile(
+    r"\b(accident|repaired|damaged?|flood(ed)?|salvage|non[- ]?runner|not running|"
+    r"engine (problem|trouble))\b", re.I)
+# (title regex, points, note). First match wins, so specific names go first.
+# Points weigh ground clearance for murram/hills, parts & mechanics in Kenya,
+# fuel economy and resale. Models not listed get UNKNOWN_MODEL_SCORE.
+MODEL_TIERS = [
+    (r"corolla ?cross", 5, "high clearance, Corolla parts"),
+    (r"rav ?4", 5, "good clearance, parts everywhere"),
+    (r"forester", 5, "AWD standard, high clearance"),
+    (r"\b(xv|crosstrek)\b", 4, "AWD standard, good clearance"),
+    (r"harrier", 4, "comfortable, pricier to run"),
+    (r"cx-?5", 4, "strong on hills"),
+    (r"x-?trail", 3, "roomy; CVT needs gentle use"),
+    (r"c-?hr", 3, "economical, lowish clearance"),
+    (r"cx-?30", 3, "economical, lowish clearance"),
+    (r"\brvr\b", 3, "simple, decent clearance"),
+    (r"cr-?v", 3, "roomy, hybrid needs specialist"),
+    (r"impreza", 3, "AWD option, low clearance"),
+    (r"prius", 3, "very economical, low clearance"),
+    (r"corolla|fielder|axio|premio|allion", 3, "cheap parts, low clearance"),
+    (r"lexus", 2, "Toyota underneath, dear parts"),
+    (r"levorg|outlander|eclipse", 2, "turbo/PHEV, few specialists"),
+]
+UNKNOWN_MODEL_SCORE = 1
+FUEL_SCORE = {"petrol": 0, "hybrid": 0.5, "diesel": -1}
+AWD_BONUS = 2
 
 MAX_PAGES = 3              # result pages scanned per site per run
 MAX_DETAIL_FETCHES = 40    # Papera detail pages fetched per run
@@ -51,6 +89,10 @@ class Car:
     manu_year: int | None = None
     allow_lhd: bool = False
     price: str | None = None
+    drive: str | None = None      # "4WD" / "2WD" / None (unknown)
+    fuel: str | None = None       # "petrol" / "hybrid" / "diesel" / None
+    score: float = 0.0
+    notes: list = field(default_factory=list)
 
     @property
     def key(self):
@@ -70,11 +112,60 @@ def cutoff():
     return t.year - MAX_AGE_YEARS, t.month
 
 
+def parse_drive(text, title=""):
+    """Labelled drive field first (avoids menu text), then the title."""
+    m = re.search(r"\bDrive(?:\s*(?:Type|System|train))?\s*[:\-]?\s*(4WD|AWD|2WD|4x4|FF|FR)\b",
+                  text or "", re.I)
+    if not m:
+        m = re.search(r"\b(4WD|AWD|4x4|2WD)\b", title or "", re.I)
+    if not m:
+        return None
+    return "4WD" if m.group(1).upper() in ("4WD", "AWD", "4X4") else "2WD"
+
+
+def parse_fuel(text, title=""):
+    if re.search(r"hybrid|e-?power|phev", title or "", re.I):
+        return "hybrid"
+    m = re.search(r"\bFuel(?:\s*Type)?\s*[:\-]?\s*(Petrol|Gasoline|Diesel|Hybrid)", text or "", re.I)
+    if not m:
+        return None
+    v = m.group(1).lower()
+    return "petrol" if v == "gasoline" else v
+
+
+def score(c: Car):
+    t = c.title or ""
+    pts, notes = UNKNOWN_MODEL_SCORE, []
+    for rx, s, note in MODEL_TIERS:
+        if re.search(rx, t, re.I):
+            pts = s
+            if note:
+                notes.append(note)
+            break
+    if c.drive == "4WD":
+        pts += AWD_BONUS
+        notes.append("4WD/AWD")
+    pts += FUEL_SCORE.get(c.fuel or "", 0)
+    if c.km is not None:
+        pts += 1 if c.km <= 25_000 else 0.5 if c.km <= 40_000 else 0
+    pv = price_value(c.price)
+    if pv and pv <= 0.7 * MAX_PRICE_USD:
+        pts += 1
+        notes.append("well under budget")
+    if c.year and c.year >= cutoff()[0] + 3:
+        pts += 0.5
+    return pts, notes
+
+
 def passes(c: Car):
     """Return (ok, reason). Unknown mileage/cc/year => reject (can't verify)."""
     cy, cm = cutoff()
     if EXCLUDE_TITLE.search(c.title or ""):
         return False, "body type"
+    if EXCLUDE_MAKES.search(c.title or ""):
+        return False, "make"
+    if EXCLUDE_CONDITION.search(c.title or ""):
+        return False, "condition"
     pv = price_value(c.price)
     if pv is None:
         if not ALLOW_UNKNOWN_PRICE:
@@ -96,6 +187,11 @@ def passes(c: Car):
         return False, "engine"
     if REQUIRE_RHD and not c.allow_lhd and c.steering and c.steering.lower() != "right":
         return False, "steering"
+    if REQUIRE_AWD and c.drive != "4WD":
+        return False, "drive"
+    c.score, c.notes = score(c)
+    if c.score < MIN_SCORE:
+        return False, "low score"
     return True, ""
 
 
@@ -170,6 +266,8 @@ def parse_bf_page(soup):
             trans=g(r"Trans\.?\s*(AT|MT|CVT|DCT)"),
             steering=g(r"Steering\s*(Right|Left)"),
             price=g(r"Price\s*\$\s*([\d,]+)"),
+            drive=parse_drive(t, title),
+            fuel=parse_fuel(t, title),
         )
         old = cars.get(c.ref)
         if old is None or (c.steering and not old.steering):
@@ -227,6 +325,8 @@ def parse_papera_detail(text, c: Car):
     c.manu_year = int(my) if my else None
     t = re.search(r"Transmission\s*([A-Z0-9 ]{0,4}?(?:A/?T|M/?T|CVT))", text, re.I)
     c.trans = t.group(1).strip() if t else None
+    c.drive = parse_drive(text, c.title)
+    c.fuel = parse_fuel(text, c.title)
     return c
 
 
@@ -299,7 +399,7 @@ def scrape_papera(checked):
         ok, why = passes(Car(**{**c.__dict__, "km": 0, "cc": MIN_CC}))  # cheap pre-check
         if why == "price":
             continue    # not cached: the price may drop later
-        if not ok and (why.startswith("too old") or why == "body type"):
+        if not ok and (why.startswith("too old") or why in ("body type", "make", "condition")):
             checked[c.key] = "no"
             continue
         if fetched >= MAX_DETAIL_FETCHES:
@@ -333,8 +433,10 @@ def fmt(c: Car):
     warn = ("" if c.steering else "\n⚠️ Steering not confirmed, check the listing")
     if (c.steering or "").lower() == "left":
         warn = "\n⚠️ Left-hand drive"
-    return (f"🚗 <b>{e(c.title)}</b> ({c.site})\n"
+    why = f"\n✅ {e(', '.join(c.notes))}" if c.notes else ""
+    return (f"🚗 <b>{e(c.title)}</b> ({c.site}) · score {c.score:.1f}\n"
             f"Year {when} · {c.km:,} km · {c.cc:,} cc · {e(c.trans or '?')}\n"
+            f"{e(c.drive or 'drive ?')} · {e(c.fuel or 'fuel ?')}{why}\n"
             f"Price: {e(('$' + c.price) if c.price and c.price != 'ASK' else (c.price or '?'))}"
             f"{warn}\n{c.url}")
 
@@ -383,9 +485,10 @@ def main():
                 reasons[why] = reasons.get(why, 0) + 1
         print(f"{name}: parsed {len(cars)}, new {n_new}, rejected {reasons}")
 
+    matches.sort(key=lambda c: c.score, reverse=True)   # best first
     if first_run:
         tg(f"✅ Car bot is live. {len(matches)} cars match right now. "
-           f"Showing up to 5, then you'll only get new ones.")
+           f"Showing the best 5, then you'll only get new ones.")
         matches = matches[:5]
     for c in matches:
         tg(fmt(c))
