@@ -12,7 +12,8 @@ from bs4 import BeautifulSoup
 # ---------------- YOUR FILTERS ----------------
 MAX_AGE_YEARS = 6          # from manufacture date
 MAX_KM = 50_000
-MIN_CC, MAX_CC = 1500, 2400
+MIN_CC, MAX_CC = 1550, 2400
+SERVER_CC_FROM = 1500      # site search uses its own dropdown steps; exact limit is applied locally
 REQUIRE_RHD = True         # right-hand drive only
 MAX_PRICE_USD = 20_000     # FOB price in USD; nothing above this is shown
 ALLOW_UNKNOWN_PRICE = False  # True = also alert on 'ASK' (price on request) cars
@@ -23,11 +24,11 @@ MAX_DETAIL_FETCHES = 40    # Papera detail pages fetched per run
 # Papera body types to search (trucks, pickups, vans, buses, ambulances are left out).
 PAPERA_BODY_TYPES = ["SEDAN", "SUV", "HATCHBACK", "COUPE", "CONVERTIBLE",
                      "STATION WAGON", "MINI VAN"]
-MAX_PAGES_PAPERA = 2       # result pages per body type
+MAX_PAGES_PAPERA = 4       # result pages per body type (15 cars per page)
 # Second safety net for both sites: skip any title containing these words.
 EXCLUDE_TITLE = re.compile(
     r"\b(truck|pick ?up|hi-?lux|hiace|van|bus|ambulance|dump|crane|minicab|"
-    r"hijet|town ?ace|lite ?ace|caravan|elf|canter|dyna|toyoace)\b", re.I)
+    r"hijet|town ?ace|lite ?ace|caravan|elf|canter|dyna|toyoace|bongo|porter|starex|county)\b", re.I)
 STATE_FILE = Path("seen.json")
 MAX_STATE = 20_000
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -48,6 +49,7 @@ class Car:
     trans: str | None = None
     steering: str | None = None   # "Right" / "Left" / None (unknown)
     manu_year: int | None = None
+    allow_lhd: bool = False
     price: str | None = None
 
     @property
@@ -92,7 +94,7 @@ def passes(c: Car):
         return False, "mileage"
     if c.cc is None or not (MIN_CC <= c.cc <= MAX_CC):
         return False, "engine"
-    if REQUIRE_RHD and c.steering and c.steering.lower() != "right":
+    if REQUIRE_RHD and not c.allow_lhd and c.steering and c.steering.lower() != "right":
         return False, "steering"
     return True, ""
 
@@ -123,6 +125,15 @@ BF_URL = ("https://www.beforward.jp/stocklist/stock_country=47/mfg_year_from={yf
 BF_BODY_TYPES = {"sedan": 4, "hatchback": 3, "suv": 6, "wagon": 5,
                  "coupe": 1, "convertible": 2, "mini van": 15}
 MAX_PAGES_BF = 2
+
+# Kia and Hyundai (Be Forward only; Papera does not stock them). Most of these
+# cars are left-hand drive, stocked in Korea. With ALLOW_LHD_KOREAN = False only the
+# few right-hand-drive ones (e.g. UK/Thailand/Japan stock) can alert.
+BF_MAKES = {"kia": 313, "hyundai": 44}
+ALLOW_LHD_KOREAN = False
+BF_MAKE_URL = ("https://www.beforward.jp/stocklist/make={mk}/mfg_year_from={yf}{steer}"
+               "/cc_from=1500/cc_to=2500/fob_price_to={pt}"
+               "/sortkey=n/view_cnt=100/page={page}")
 
 
 def parse_bf_page(soup):
@@ -183,6 +194,23 @@ def scrape_beforward(checked):
             errors += 1
     if errors == len(BF_BODY_TYPES):
         raise RuntimeError("beforward unreachable")
+
+    # Kia / Hyundai: searched by make, any stock country, all body types
+    steer = "" if ALLOW_LHD_KOREAN else "/steering=Right"
+    for name, mk in BF_MAKES.items():
+        try:
+            for p in range(1, MAX_PAGES_BF + 1):
+                url = BF_MAKE_URL.format(mk=mk, yf=yf, steer=steer, pt=MAX_PRICE_USD, page=p)
+                page = parse_bf_page(BeautifulSoup(get(url), "html.parser"))
+                time.sleep(1.5)
+                new = {k: v for k, v in page.items() if k not in found}
+                for c in new.values():
+                    c.allow_lhd = ALLOW_LHD_KOREAN
+                found.update(new)
+                if not new:
+                    break
+        except RuntimeError:
+            print(f"  {name} search failed", file=sys.stderr)
     return list(found.values())
 
 
@@ -206,10 +234,10 @@ def papera_search(extra, pages):
     cy, _ = cutoff()
     found = {}
     for p in range(1, pages + 1):
-        params = {"yf": cy, "cc_a": MIN_CC, "cc_b": 2500, "mile": MAX_KM,
+        params = {"yf": cy, "cc_a": SERVER_CC_FROM, "cc_b": 2500, "mile": MAX_KM,
                   "pt": MAX_PRICE_USD, "find": "Search", **extra}
         if p > 1:
-            params["page"] = p
+            params["skip"] = p   # Papera's real pagination parameter (page 2 = skip=2)
         soup = BeautifulSoup(get(PA_LIST, params), "html.parser")
         before = len(found)
         for a in soup.find_all("a", href=re.compile(r"detail\.php\?ref=(\d+)")):
@@ -237,7 +265,7 @@ def papera_search(extra, pages):
             )
         time.sleep(1.5)
         if len(found) == before:
-            break   # page param ignored or no more results
+            break   # no more results
     return found
 
 
@@ -302,7 +330,9 @@ def tg(text):
 def fmt(c: Car):
     e = html.escape
     when = f"{c.year}/{c.month:02d}" if c.month else str(c.year)
-    warn = "" if c.steering else "\n⚠️ Steering not confirmed, check the listing"
+    warn = ("" if c.steering else "\n⚠️ Steering not confirmed, check the listing")
+    if (c.steering or "").lower() == "left":
+        warn = "\n⚠️ Left-hand drive"
     return (f"🚗 <b>{e(c.title)}</b> ({c.site})\n"
             f"Year {when} · {c.km:,} km · {c.cc:,} cc · {e(c.trans or '?')}\n"
             f"Price: {e(('$' + c.price) if c.price and c.price != 'ASK' else (c.price or '?'))}"
