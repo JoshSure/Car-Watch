@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Japanese used-car watcher: Papera + Be Forward -> Telegram."""
+"""Japanese used-car watcher: Papera + Be Forward -> Telegram (CIF Mombasa pricing)."""
 import html, json, os, re, sys, time
 from dataclasses import dataclass, field
 from datetime import date
@@ -15,7 +15,13 @@ MAX_KM = 50_000
 MIN_CC, MAX_CC = 1550, 2400
 SERVER_CC_FROM = 1500      # site search uses its own dropdown steps; exact limit is applied locally
 REQUIRE_RHD = True         # right-hand drive only
-MAX_PRICE_USD = 20_000     # FOB price in USD; nothing above this is shown
+MAX_CIF_USD = 20_000       # CIF Mombasa price in USD; nothing above this is shown
+MIN_HP = 170               # real horsepower (PS is converted to hp); unknown hp is rejected
+# The sites list FOB (Japanese port). CIF Mombasa = FOB + sea freight + insurance.
+# If a listing states a Mombasa CIF itself, that figure is used; otherwise it is estimated:
+FREIGHT_TO_MOMBASA = 1_300   # USD, RoRo Japan -> Mombasa. Set this to your agent's current quote
+INSURANCE_PCT = 0.01         # of FOB
+SERVER_FOB_MAX = MAX_CIF_USD - 500   # loose FOB cap sent to the sites; exact CIF test is local
 ALLOW_UNKNOWN_PRICE = False  # True = also alert on 'ASK' (price on request) cars
 # transmission: any (A/T or M/T)
 
@@ -88,7 +94,11 @@ class Car:
     steering: str | None = None   # "Right" / "Left" / None (unknown)
     manu_year: int | None = None
     allow_lhd: bool = False
-    price: str | None = None
+    price: str | None = None      # FOB as listed
+    cif: int | None = None        # CIF Mombasa (listed or estimated)
+    cif_src: str = ""
+    hp: float | None = None       # horsepower (listed or estimated)
+    hp_src: str = ""
     drive: str | None = None      # "4WD" / "2WD" / None (unknown)
     fuel: str | None = None       # "petrol" / "hybrid" / "diesel" / None
     score: float = 0.0
@@ -105,6 +115,76 @@ def price_value(price):
         return None
     m = re.search(r"\d[\d,]*", price)
     return int(m.group(0).replace(",", "")) if m else None
+
+
+def parse_cif(text, fob):
+    """CIF Mombasa if the page states one next to the word 'Mombasa'. Sanity-checked
+    against FOB so a stray number can never be mistaken for it."""
+    pv = price_value(fob)
+    m = re.search(r"Mombasa\D{0,30}([\d,]{4,7})", text or "", re.I)
+    if not (pv and m):
+        return None
+    v = int(m.group(1).replace(",", ""))
+    return v if pv + 500 <= v <= pv + 3500 else None
+
+
+def cif_mombasa(c):
+    """(cif, source). Listed figure if present, else FOB + freight + insurance."""
+    pv = price_value(c.price)
+    if pv is None:
+        return None, ""
+    if c.cif and c.cif_src == "listed":
+        return c.cif, "listed"
+    return round(pv * (1 + INSURANCE_PCT) + FREIGHT_TO_MOMBASA), "est."
+
+
+def parse_hp(text):
+    """Power figure stated on the page, converted to hp. None if not stated."""
+    m = re.search(r"\b(?:Max(?:imum)?\.?\s*)?(?:Engine\s*)?(?:Power|Output|Horse ?power)"
+                  r"\s*[:\-]?\s*(\d{2,3})\s*(PS|HP|BHP|kW)\b", text or "", re.I)
+    if not m:
+        return None
+    return int(m.group(1)) * {"ps": PS_TO_HP, "kw": 1.341}.get(m.group(2).lower(), 1.0)
+
+
+# Used only when the page states no power figure. Japanese specs are in PS; 1 PS = 0.9863 hp.
+# (title regex, cc from, cc to, fuel or None for any, PS, first model year or 0).
+# FIRST MATCH WINS. Figures are approximate, from general knowledge: check them before
+# relying on a borderline car. A car not matched here is rejected as "hp unknown".
+PS_TO_HP = 0.9863
+HP_TABLE = [
+    (r"corolla ?cross",       1900, 2100, "petrol", 171, 0),
+    (r"corolla ?cross",       1700, 1900, "hybrid", 122, 0),
+    (r"rav ?4",               1900, 2100, "petrol", 171, 2019),
+    (r"rav ?4",               1900, 2100, "petrol", 151, 0),
+    (r"harrier",              1997, 2000, "petrol", 231, 0),    # 2.0 turbo (1998 cc)
+    (r"harrier",              1900, 1996, "petrol", 171, 2020),
+    (r"harrier",              1900, 1996, "petrol", 151, 0),
+    (r"forester",             1997, 2000, "petrol", 280, 0),    # 2.0 XT turbo (1998 cc)
+    (r"forester",             1700, 1850, "petrol", 177, 0),    # 1.8 turbo
+    (r"forester",             1900, 1996, None,     148, 0),    # 2.0 NA / e-Boxer (1995 cc)
+    (r"levorg",               1997, 2000, "petrol", 300, 0),    # 2.0 GT-S turbo
+    (r"levorg",               1500, 1650, "petrol", 170, 0),    # 1.6 turbo
+    (r"cx-?5",                2100, 2300, "diesel", 175, 0),    # 2.2 diesel
+    (r"cx-?5",                1900, 2100, "petrol", 156, 0),
+    (r"nx ?200t|is ?200t|rx ?200t", 1900, 2100, None, 238, 0),  # Lexus 2.0 turbo
+    (r"ux ?200",              1900, 2000, "petrol", 171, 0),
+    (r"x-?trail",             1900, 2100, None,     147, 0),
+    (r"\b(xv|crosstrek)\b",   1900, 2100, None,     154, 0),
+    (r"impreza",              1900, 2100, None,     154, 0),
+    (r"prius|c-?hr|ct ?200h", 1700, 1850, "hybrid", 122, 0),
+    (r"\brvr\b|outlander",    1700, 2100, None,     150, 0),
+    (r"corolla|fielder|axio|premio|allion", 1500, 2100, None, 140, 0),
+]
+
+
+def estimate_hp(c):
+    fuel = c.fuel or "petrol"
+    for rx, lo, hi, f, ps, yf in HP_TABLE:
+        if (re.search(rx, c.title or "", re.I) and c.cc and lo <= c.cc <= hi
+                and (f is None or f == fuel) and (c.year or 0) >= yf):
+            return ps * PS_TO_HP
+    return None
 
 
 def cutoff():
@@ -148,10 +228,9 @@ def score(c: Car):
     pts += FUEL_SCORE.get(c.fuel or "", 0)
     if c.km is not None:
         pts += 1 if c.km <= 25_000 else 0.5 if c.km <= 40_000 else 0
-    pv = price_value(c.price)
-    if pv and pv <= 0.7 * MAX_PRICE_USD:
+    if c.cif and c.cif <= 0.7 * MAX_CIF_USD:
         pts += 1
-        notes.append("well under budget")
+        notes.append("well under budget (CIF)")
     if c.year and c.year >= cutoff()[0] + 3:
         pts += 0.5
     return pts, notes
@@ -166,12 +245,14 @@ def passes(c: Car):
         return False, "make"
     if EXCLUDE_CONDITION.search(c.title or ""):
         return False, "condition"
-    pv = price_value(c.price)
-    if pv is None:
+    cif, src = cif_mombasa(c)
+    if cif is None:
         if not ALLOW_UNKNOWN_PRICE:
             return False, "price"
-    elif pv > MAX_PRICE_USD:
+    elif cif > MAX_CIF_USD:
         return False, "price"
+    else:
+        c.cif, c.cif_src = cif, src
     if c.year is None:
         return False, "no year"
     if c.manu_year is not None and c.manu_year <= cy:
@@ -185,6 +266,12 @@ def passes(c: Car):
         return False, "mileage"
     if c.cc is None or not (MIN_CC <= c.cc <= MAX_CC):
         return False, "engine"
+    if c.hp is None:
+        c.hp, c.hp_src = estimate_hp(c), "est."
+    if c.hp is None:
+        return False, "hp unknown"
+    if c.hp < MIN_HP:
+        return False, "hp"
     if REQUIRE_RHD and not c.allow_lhd and c.steering and c.steering.lower() != "right":
         return False, "steering"
     if REQUIRE_AWD and c.drive != "4WD":
@@ -269,6 +356,9 @@ def parse_bf_page(soup):
             drive=parse_drive(t, title),
             fuel=parse_fuel(t, title),
         )
+        c.hp, c.hp_src = parse_hp(t), "listed"
+        c.cif = parse_cif(t, c.price)
+        c.cif_src = "listed" if c.cif else ""
         old = cars.get(c.ref)
         if old is None or (c.steering and not old.steering):
             cars[c.ref] = c
@@ -281,7 +371,7 @@ def scrape_beforward(checked):
     for name, vt in BF_BODY_TYPES.items():
         try:
             for p in range(1, MAX_PAGES_BF + 1):
-                soup = BeautifulSoup(get(BF_URL.format(yf=yf, pt=MAX_PRICE_USD, vt=vt, page=p)), "html.parser")
+                soup = BeautifulSoup(get(BF_URL.format(yf=yf, pt=SERVER_FOB_MAX, vt=vt, page=p)), "html.parser")
                 page = parse_bf_page(soup)
                 time.sleep(1.5)
                 new = {k: v for k, v in page.items() if k not in found}
@@ -298,7 +388,7 @@ def scrape_beforward(checked):
     for name, mk in BF_MAKES.items():
         try:
             for p in range(1, MAX_PAGES_BF + 1):
-                url = BF_MAKE_URL.format(mk=mk, yf=yf, steer=steer, pt=MAX_PRICE_USD, page=p)
+                url = BF_MAKE_URL.format(mk=mk, yf=yf, steer=steer, pt=SERVER_FOB_MAX, page=p)
                 page = parse_bf_page(BeautifulSoup(get(url), "html.parser"))
                 time.sleep(1.5)
                 new = {k: v for k, v in page.items() if k not in found}
@@ -327,6 +417,9 @@ def parse_papera_detail(text, c: Car):
     c.trans = t.group(1).strip() if t else None
     c.drive = parse_drive(text, c.title)
     c.fuel = parse_fuel(text, c.title)
+    c.hp, c.hp_src = parse_hp(text), "listed"
+    c.cif = parse_cif(text, c.price)
+    c.cif_src = "listed" if c.cif else ""
     return c
 
 
@@ -335,7 +428,7 @@ def papera_search(extra, pages):
     found = {}
     for p in range(1, pages + 1):
         params = {"yf": cy, "cc_a": SERVER_CC_FROM, "cc_b": 2500, "mile": MAX_KM,
-                  "pt": MAX_PRICE_USD, "find": "Search", **extra}
+                  "pt": SERVER_FOB_MAX, "find": "Search", **extra}
         if p > 1:
             params["skip"] = p   # Papera's real pagination parameter (page 2 = skip=2)
         soup = BeautifulSoup(get(PA_LIST, params), "html.parser")
@@ -396,7 +489,7 @@ def scrape_papera(checked):
             checked[c.key] = "no"
             continue
         c.steering = "Right" if lhd_ok else None
-        ok, why = passes(Car(**{**c.__dict__, "km": 0, "cc": MIN_CC}))  # cheap pre-check
+        ok, why = passes(Car(**{**c.__dict__, "km": 0, "cc": MIN_CC, "hp": MIN_HP}))  # cheap pre-check
         if why == "price":
             continue    # not cached: the price may drop later
         if not ok and (why.startswith("too old") or why in ("body type", "make", "condition")):
@@ -436,8 +529,10 @@ def fmt(c: Car):
     why = f"\n✅ {e(', '.join(c.notes))}" if c.notes else ""
     return (f"🚗 <b>{e(c.title)}</b> ({c.site}) · score {c.score:.1f}\n"
             f"Year {when} · {c.km:,} km · {c.cc:,} cc · {e(c.trans or '?')}\n"
-            f"{e(c.drive or 'drive ?')} · {e(c.fuel or 'fuel ?')}{why}\n"
-            f"Price: {e(('$' + c.price) if c.price and c.price != 'ASK' else (c.price or '?'))}"
+            f"{e(c.drive or 'drive ?')} · {e(c.fuel or 'fuel ?')} · "
+            f"{'~' if c.hp_src == 'est.' else ''}{c.hp:.0f} hp{why}\n"
+            f"CIF Mombasa: {('$' + format(c.cif, ',') + ' (' + c.cif_src + ')') if c.cif else '?'}"
+            f" · FOB {e(('$' + c.price) if c.price and c.price != 'ASK' else (c.price or '?'))}"
             f"{warn}\n{c.url}")
 
 
