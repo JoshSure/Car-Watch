@@ -23,7 +23,7 @@ FREIGHT_TO_MOMBASA = 1_300   # USD, RoRo Japan -> Mombasa. Set this to your agen
 INSURANCE_PCT = 0.01         # of FOB
 SERVER_FOB_MAX = MAX_CIF_USD - 500   # loose FOB cap sent to the sites; exact CIF test is local
 ALLOW_UNKNOWN_PRICE = False  # True = also alert on 'ASK' (price on request) cars
-DEBUG_PRICE = True           # True = log up to 10 price-rejected cars per run (FOB, CIF, link); set False when done
+DEBUG_PRICE = False          # True = log up to 10 price-rejected cars per run (FOB, CIF, link); set False when done
 # transmission: any (A/T or M/T)
 
 # ---------------- HILLS / ECONOMY / VALUE (Kenya) ----------------
