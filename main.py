@@ -753,6 +753,9 @@ def main():
                 matches.append(c)
             else:
                 reasons[why] = reasons.get(why, 0) + 1
+                if why == "price" and os.environ.get("DEBUG_PRICE") and reasons[why] <= 10:
+                    est = cif_mombasa(c)[0]
+                    print(f"  price? {c.title[:45]!r} | FOB {c.price!r} | CIF {est} | {c.url}")
         print(f"{name}: parsed {len(cars)}, new {n_new}, rejected {reasons}")
 
     matches.sort(key=lambda c: c.score, reverse=True)   # best first
