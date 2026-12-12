@@ -23,6 +23,7 @@ FREIGHT_TO_MOMBASA = 1_300   # USD, RoRo Japan -> Mombasa. Set this to your agen
 INSURANCE_PCT = 0.01         # of FOB
 SERVER_FOB_MAX = MAX_CIF_USD - 500   # loose FOB cap sent to the sites; exact CIF test is local
 ALLOW_UNKNOWN_PRICE = False  # True = also alert on 'ASK' (price on request) cars
+DEBUG_PRICE = True           # True = log up to 10 price-rejected cars per run (FOB, CIF, link); set False when done
 # transmission: any (A/T or M/T)
 
 # ---------------- HILLS / ECONOMY / VALUE (Kenya) ----------------
@@ -753,7 +754,7 @@ def main():
                 matches.append(c)
             else:
                 reasons[why] = reasons.get(why, 0) + 1
-                if why == "price" and os.environ.get("DEBUG_PRICE") and reasons[why] <= 10:
+                if why == "price" and DEBUG_PRICE and reasons[why] <= 10:
                     est = cif_mombasa(c)[0]
                     print(f"  price? {c.title[:45]!r} | FOB {c.price!r} | CIF {est} | {c.url}")
         print(f"{name}: parsed {len(cars)}, new {n_new}, rejected {reasons}")
