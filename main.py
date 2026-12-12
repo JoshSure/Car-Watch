@@ -16,7 +16,7 @@ MIN_CC, MAX_CC = 1550, 2400
 SERVER_CC_FROM = 1500      # site search uses its own dropdown steps; exact limit is applied locally
 REQUIRE_RHD = True         # right-hand drive only
 MAX_CIF_USD = 20_000       # CIF Mombasa price in USD; nothing above this is shown
-MIN_HP = 170               # real horsepower (PS is converted to hp); unknown hp is rejected
+MIN_HP = 160               # real horsepower (PS is converted to hp); unknown hp is rejected
 # The sites list FOB (Japanese port). CIF Mombasa = FOB + sea freight + insurance.
 # If a listing states a Mombasa CIF itself, that figure is used; otherwise it is estimated:
 FREIGHT_TO_MOMBASA = 1_300   # USD, RoRo Japan -> Mombasa. Set this to your agent's current quote
@@ -63,6 +63,24 @@ UNKNOWN_MODEL_SCORE = 1
 FUEL_SCORE = {"petrol": 0, "hybrid": 0.5, "diesel": -1}
 AWD_BONUS = 2
 
+# ---------------- HILL-CAPABILITY THRESHOLDS ----------------
+# Applied after the hp check. A value stated on the listing is used first; gaps are
+# filled from SPEC_TABLE below (approximate, by model). A spec that is KNOWN and fails
+# rejects the car. A spec that stays UNKNOWN does not reject it (the alert gets a
+# warning instead) unless REJECT_UNKNOWN_SPECS is True.
+MIN_TORQUE_NM = 170              # petrol / naturally aspirated
+MIN_TORQUE_NM_BOOSTED = 220      # diesel or turbo
+MIN_HP_PER_TONNE = 90
+MAX_KERB_WEIGHT_KG = 1500
+KERB_CAP_BELOW_HP = 150          # the kerb cap only applies to engines under this hp; stronger
+                                 # engines are judged by hp/tonne alone. Set to 9999 to apply
+                                 # MAX_KERB_WEIGHT_KG to every car.
+MIN_GROUND_CLEARANCE_MM = 160
+PREFERRED_DRIVETRAIN = ["AWD", "4WD"]   # scoring bonus (AWD_BONUS), not a requirement; use REQUIRE_AWD for that
+REJECT_UNKNOWN_SPECS = False     # True = reject cars whose torque/weight/clearance can't be found
+PREFERRED_DRIVES = {{"AWD": "4WD", "4WD": "4WD", "4X4": "4WD", "2WD": "2WD", "FF": "2WD", "FR": "2WD"}
+                    .get(d.upper(), d.upper()) for d in PREFERRED_DRIVETRAIN}
+
 MAX_PAGES = 3              # result pages scanned per site per run
 MAX_DETAIL_FETCHES = 40    # Papera detail pages fetched per run
 # Papera body types to search (trucks, pickups, vans, buses, ambulances are left out).
@@ -101,6 +119,11 @@ class Car:
     hp_src: str = ""
     drive: str | None = None      # "4WD" / "2WD" / None (unknown)
     fuel: str | None = None       # "petrol" / "hybrid" / "diesel" / None
+    torque_nm: float | None = None    # listed or estimated
+    kerb_kg: float | None = None
+    clearance_mm: float | None = None
+    est_specs: set = field(default_factory=set)    # which of the three above are estimates
+    spec_gaps: list = field(default_factory=list)  # which are still unknown
     score: float = 0.0
     notes: list = field(default_factory=list)
 
@@ -187,6 +210,115 @@ def estimate_hp(c):
     return None
 
 
+# ---------------- torque / weight / clearance ----------------
+def parse_torque(text):
+    """Max torque stated on the page, in Nm (kgf-m is converted). None if not stated."""
+    m = re.search(r"\b(?:Max(?:imum)?\.?\s*)?Torque\s*[:\-]?\s*(\d{2,3}(?:\.\d+)?)\s*"
+                  r"(N[\s\u00b7.\-]?m|kgf?[\s\u00b7.\-]?m)\b", text or "", re.I)
+    if not m:
+        return None
+    v = float(m.group(1)) * (1.0 if m.group(2)[0] in "Nn" else 9.80665)
+    return v if 50 <= v <= 1000 else None
+
+
+def parse_kerb(text):
+    m = re.search(r"\b(?:Kerb|Curb|Vehicle)\s*(?:Weight|Mass)\s*[:\-]?\s*([\d,]{3,5})\s*kg\b",
+                  text or "", re.I)
+    if not m:
+        return None
+    v = int(m.group(1).replace(",", ""))
+    return v if 600 <= v <= 3500 else None
+
+
+def parse_clearance(text):
+    m = re.search(r"\b(?:Ground|Road)\s*Clearance\s*[:\-]?\s*(\d{2,3})\s*mm\b", text or "", re.I)
+    if not m:
+        return None
+    v = int(m.group(1))
+    return v if 80 <= v <= 350 else None
+
+
+def parse_specs(text, c):
+    c.torque_nm, c.kerb_kg, c.clearance_mm = parse_torque(text), parse_kerb(text), parse_clearance(text)
+
+
+# Used only for values the page does not state. Same matching rules as HP_TABLE
+# (title regex, cc from, cc to, fuel or None, first model year or 0) then
+# (torque Nm, kerb kg, ground clearance mm). FIRST MATCH WINS. Approximate figures from
+# general knowledge: check them before relying on a borderline car. None = unknown
+# (hybrids: engine torque alone is misleading, so it is left unknown).
+SPEC_TABLE = [
+    (r"corolla ?cross",       1900, 2100, "petrol", 0,    203, 1400, 161),
+    (r"corolla ?cross",       1700, 1900, "hybrid", 0,    None, 1390, 161),
+    (r"rav ?4",               1900, 2100, "petrol", 2019, 207, 1540, 190),
+    (r"rav ?4",               1900, 2100, "petrol", 0,    193, 1500, 190),
+    (r"harrier",              1997, 2000, "petrol", 0,    350, 1650, 195),
+    (r"harrier",              1900, 1996, "petrol", 2020, 207, 1600, 195),
+    (r"harrier",              1900, 1996, "petrol", 0,    193, 1570, 165),
+    (r"forester",             1997, 2000, "petrol", 0,    350, 1540, 220),
+    (r"forester",             1700, 1850, "petrol", 0,    300, 1560, 220),
+    (r"forester",             1900, 1996, None,     0,    188, 1600, 220),
+    (r"levorg",               1997, 2000, "petrol", 0,    400, 1560, 135),
+    (r"levorg",               1500, 1650, "petrol", 0,    250, 1490, 135),
+    (r"cx-?5",                2100, 2300, "diesel", 0,    420, 1650, 210),
+    (r"cx-?5",                1900, 2100, "petrol", 0,    199, 1540, 210),
+    (r"nx ?200t",             1900, 2100, None,     0,    350, 1750, 185),
+    (r"rx ?200t",             1900, 2100, None,     0,    350, 1950, 200),
+    (r"is ?200t",             1900, 2100, None,     0,    350, 1640, 130),
+    (r"ux ?200",              1900, 2000, "petrol", 0,    205, 1540, 160),
+    (r"x-?trail",             1900, 2100, None,     0,    207, 1480, 205),
+    (r"\b(xv|crosstrek)\b",   1900, 2100, None,     0,    196, 1450, 200),
+    (r"impreza",              1900, 2100, None,     0,    196, 1400, 135),
+    (r"prius",                1700, 1850, "hybrid", 0,    None, 1380, 130),
+    (r"c-?hr",                1700, 1850, "hybrid", 0,    None, 1400, 155),
+    (r"ct ?200h",             1700, 1850, "hybrid", 0,    None, 1450, 125),
+    (r"\brvr\b|outlander",    1700, 2100, None,     0,    195, 1420, 190),
+    (r"corolla|fielder|axio|premio|allion", 1500, 2100, None, 0, 172, 1250, 140),
+]
+
+
+def fill_specs(c):
+    """Fill torque / kerb weight / clearance the listing did not state from SPEC_TABLE."""
+    fuel = c.fuel or "petrol"
+    est = set()
+    for rx, lo, hi, f, yf, tq, kg, cl in SPEC_TABLE:
+        if (re.search(rx, c.title or "", re.I) and c.cc and lo <= c.cc <= hi
+                and (f is None or f == fuel) and (c.year or 0) >= yf):
+            for name, val in (("torque_nm", tq), ("kerb_kg", kg), ("clearance_mm", cl)):
+                if getattr(c, name) is None and val is not None:
+                    setattr(c, name, val)
+                    est.add(name)
+            break
+    c.est_specs = est
+
+
+def is_boosted(c):
+    return c.fuel == "diesel" or bool(re.search(
+        r"turbo|\b\d{3}t\b|\bXT\b|GT-?S|\bTSI\b|ecoboost", c.title or "", re.I))
+
+
+def check_specs(c):
+    """(reason, gaps). reason is '' if every KNOWN spec meets its threshold."""
+    gaps = []
+    need_tq = MIN_TORQUE_NM_BOOSTED if is_boosted(c) else MIN_TORQUE_NM
+    if c.torque_nm is None:
+        gaps.append("torque")
+    elif c.torque_nm < need_tq:
+        return "torque", gaps
+    if c.clearance_mm is None:
+        gaps.append("clearance")
+    elif c.clearance_mm < MIN_GROUND_CLEARANCE_MM:
+        return "clearance", gaps
+    if c.kerb_kg is None:
+        gaps.append("weight")
+    else:
+        if c.hp < KERB_CAP_BELOW_HP and c.kerb_kg > MAX_KERB_WEIGHT_KG:
+            return "weight", gaps
+        if c.hp / (c.kerb_kg / 1000) < MIN_HP_PER_TONNE:
+            return "power/weight", gaps
+    return "", gaps
+
+
 def cutoff():
     t = date.today()
     return t.year - MAX_AGE_YEARS, t.month
@@ -222,7 +354,7 @@ def score(c: Car):
             if note:
                 notes.append(note)
             break
-    if c.drive == "4WD":
+    if c.drive in PREFERRED_DRIVES:
         pts += AWD_BONUS
         notes.append("4WD/AWD")
     pts += FUEL_SCORE.get(c.fuel or "", 0)
@@ -272,6 +404,13 @@ def passes(c: Car):
         return False, "hp unknown"
     if c.hp < MIN_HP:
         return False, "hp"
+    fill_specs(c)
+    why_spec, gaps = check_specs(c)
+    if why_spec:
+        return False, why_spec
+    if gaps and REJECT_UNKNOWN_SPECS:
+        return False, "specs unknown"
+    c.spec_gaps = gaps
     if REQUIRE_RHD and not c.allow_lhd and c.steering and c.steering.lower() != "right":
         return False, "steering"
     if REQUIRE_AWD and c.drive != "4WD":
@@ -357,6 +496,7 @@ def parse_bf_page(soup):
             fuel=parse_fuel(t, title),
         )
         c.hp, c.hp_src = parse_hp(t), "listed"
+        parse_specs(t, c)
         c.cif = parse_cif(t, c.price)
         c.cif_src = "listed" if c.cif else ""
         old = cars.get(c.ref)
@@ -418,6 +558,7 @@ def parse_papera_detail(text, c: Car):
     c.drive = parse_drive(text, c.title)
     c.fuel = parse_fuel(text, c.title)
     c.hp, c.hp_src = parse_hp(text), "listed"
+    parse_specs(text, c)
     c.cif = parse_cif(text, c.price)
     c.cif_src = "listed" if c.cif else ""
     return c
@@ -527,10 +668,20 @@ def fmt(c: Car):
     if (c.steering or "").lower() == "left":
         warn = "\n⚠️ Left-hand drive"
     why = f"\n✅ {e(', '.join(c.notes))}" if c.notes else ""
+
+    def sp(name, val, unit):
+        if val is None:
+            return f"? {unit}"
+        return f"{'~' if name in c.est_specs else ''}{val:,.0f} {unit}"
+    pw = (f"{c.hp / (c.kerb_kg / 1000):.0f}" if c.kerb_kg else "?")
+    specs = (f"\n{sp('torque_nm', c.torque_nm, 'Nm')} · {sp('kerb_kg', c.kerb_kg, 'kg')} · "
+             f"{sp('clearance_mm', c.clearance_mm, 'mm clearance')} · {pw} hp/t")
+    if c.spec_gaps:
+        specs += f"\n⚠️ Unverified: {', '.join(c.spec_gaps)}"
     return (f"🚗 <b>{e(c.title)}</b> ({c.site}) · score {c.score:.1f}\n"
             f"Year {when} · {c.km:,} km · {c.cc:,} cc · {e(c.trans or '?')}\n"
             f"{e(c.drive or 'drive ?')} · {e(c.fuel or 'fuel ?')} · "
-            f"{'~' if c.hp_src == 'est.' else ''}{c.hp:.0f} hp{why}\n"
+            f"{'~' if c.hp_src == 'est.' else ''}{c.hp:.0f} hp{why}{specs}\n"
             f"CIF Mombasa: {('$' + format(c.cif, ',') + ' (' + c.cif_src + ')') if c.cif else '?'}"
             f" · FOB {e(('$' + c.price) if c.price and c.price != 'ASK' else (c.price or '?'))}"
             f"{warn}\n{c.url}")
