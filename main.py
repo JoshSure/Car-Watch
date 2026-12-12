@@ -421,17 +421,33 @@ def passes(c: Car):
     return True, ""
 
 
+class PageNotFound(RuntimeError):
+    """HTTP 404. Not retried: on page 2+ it just means the search has no more results."""
+
+
 def get(url, params=None, tries=3):
     for i in range(tries):
         try:
             r = requests.get(url, params=params, timeout=30,
                              headers={"User-Agent": UA, "Accept-Language": "en"})
+            if r.status_code == 404:
+                raise PageNotFound(f"404 {url}")
             r.raise_for_status()
             return r.text
         except requests.RequestException as e:
             print(f"  GET failed ({e}), try {i+1}", file=sys.stderr)
             time.sleep(2 * (i + 1))
     raise RuntimeError(f"could not fetch {url}")
+
+
+def get_page(url, page, params=None):
+    """get() for paged searches: a 404 on page 2+ means 'no more results' (returns None)."""
+    try:
+        return get(url, params)
+    except PageNotFound:
+        if page > 1:
+            return None
+        raise
 
 
 def num(s):
@@ -511,8 +527,10 @@ def scrape_beforward(checked):
     for name, vt in BF_BODY_TYPES.items():
         try:
             for p in range(1, MAX_PAGES_BF + 1):
-                soup = BeautifulSoup(get(BF_URL.format(yf=yf, pt=SERVER_FOB_MAX, vt=vt, page=p)), "html.parser")
-                page = parse_bf_page(soup)
+                txt = get_page(BF_URL.format(yf=yf, pt=SERVER_FOB_MAX, vt=vt, page=p), p)
+                if txt is None:
+                    break   # no more pages
+                page = parse_bf_page(BeautifulSoup(txt, "html.parser"))
                 time.sleep(1.5)
                 new = {k: v for k, v in page.items() if k not in found}
                 found.update(new)
@@ -529,7 +547,10 @@ def scrape_beforward(checked):
         try:
             for p in range(1, MAX_PAGES_BF + 1):
                 url = BF_MAKE_URL.format(mk=mk, yf=yf, steer=steer, pt=SERVER_FOB_MAX, page=p)
-                page = parse_bf_page(BeautifulSoup(get(url), "html.parser"))
+                txt = get_page(url, p)
+                if txt is None:
+                    break   # no more pages
+                page = parse_bf_page(BeautifulSoup(txt, "html.parser"))
                 time.sleep(1.5)
                 new = {k: v for k, v in page.items() if k not in found}
                 for c in new.values():
@@ -572,7 +593,10 @@ def papera_search(extra, pages):
                   "pt": SERVER_FOB_MAX, "find": "Search", **extra}
         if p > 1:
             params["skip"] = p   # Papera's real pagination parameter (page 2 = skip=2)
-        soup = BeautifulSoup(get(PA_LIST, params), "html.parser")
+        txt = get_page(PA_LIST, p, params)
+        if txt is None:
+            break   # no more pages
+        soup = BeautifulSoup(txt, "html.parser")
         before = len(found)
         for a in soup.find_all("a", href=re.compile(r"detail\.php\?ref=(\d+)")):
             ref = re.search(r"ref=(\d+)", a["href"]).group(1)
