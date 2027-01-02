@@ -1,13 +1,5 @@
 {
 "checked": {
-"beforward:CF814945": "no",
-"beforward:CF814959": "no",
-"beforward:CF814965": "no",
-"beforward:CF814985": "no",
-"beforward:CF814988": "no",
-"beforward:CF814997": "no",
-"beforward:CF815035": "no",
-"beforward:CF815068": "no",
 "beforward:CF815088": "no",
 "beforward:CF815146": "no",
 "beforward:CF815151": "no",
@@ -19999,7 +19991,15 @@
 "beforward:CG111701": "no",
 "beforward:CG111737": "no",
 "beforward:CF793019": "no",
-"beforward:CG111781": "no"
+"beforward:CG111781": "no",
+"beforward:CF053209": "no",
+"beforward:CG112150": "no",
+"beforward:CG112153": "no",
+"beforward:CF573436": "no",
+"beforward:CF353385": "no",
+"beforward:CF267930": "no",
+"beforward:CF321587": "no",
+"beforward:CF553705": "no"
 },
 "failing": {
 "papera": false,
